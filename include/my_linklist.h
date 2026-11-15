@@ -111,19 +111,19 @@ private:
     }
 
     Index pop_free_unlocked() noexcept {
-        return ListBase::pop_free_unlocked(free_, view());
+        return ListBase::pop_unlocked(free_, view());
     }
 
     void push_free_unlocked(Index idx) noexcept {
-        ListBase::push_free_unlocked(free_, view(), idx);
+        ListBase::push_unlocked(free_, view(), idx);
     }
 
     Index pop_used_unlocked() noexcept {
-        return ListBase::pop_used_unlocked(used_, view());
+        return ListBase::pop_unlocked(used_, view());
     }
 
     void push_back_unlocked(List& list, Index idx) noexcept {
-        ListBase::push_back_unlocked(list, view(), idx);
+        ListBase::push_unlocked(list, view(), idx);
     }
 
     void unlink_unlocked(List& list, Index idx) noexcept {
@@ -445,6 +445,16 @@ public:
         erase_impl([this](List& dst) noexcept {
             return detach_all_locked(dst);
         });
+    }
+
+    /// @brief 尝试整理 free 链（提高缓存命中率），重置为 0→1→...→N-1
+    /// @note 不移动任何对象，仅重写每个 Node 的 prev/next。
+    ///       仅在 free_.size == Capacity（池全空）时生效，否则直接返回。
+    ///       原因：在执行多次条件删除等移动操作后，链的缓存命中会下降。
+    void try_compact() noexcept {
+        Guard lock(mtx_);
+        if (free_.size == Capacity) {
+            init_free_list_unlocked();
     }
 
 private:
