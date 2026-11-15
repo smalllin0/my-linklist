@@ -455,6 +455,7 @@ public:
         Guard lock(mtx_);
         if (free_.size == Capacity) {
             init_free_list_unlocked();
+        }
     }
 
 private:

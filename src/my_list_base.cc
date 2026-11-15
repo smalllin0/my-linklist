@@ -9,74 +9,39 @@
 
 // ---------- 初始化 ----------
 
-void ListBase::init_free_list(List& free, const NodeView& v,
+void ListBase::init_free_list(List& list, const NodeView& v,
                               Size capacity) noexcept {
     for (Size i = 0; i < capacity; ++i) {
         auto* n = node_at(v, i);
         n->prev = (i > 0) ? static_cast<Index>(i - 1) : -1;
         n->next = (i + 1 < capacity) ? static_cast<Index>(i + 1) : -1;
     }
-    free.head = 0;
-    free.tail = static_cast<Index>(capacity - 1);
-    free.size = capacity;
+    list.head = 0;
+    list.tail = static_cast<Index>(capacity - 1);
+    list.size = capacity;
 }
 
-// ---------- free 链 ----------
-
-ListBase::Index ListBase::pop_free_unlocked(List& free,
-                                            const NodeView& v) noexcept {
-    if (free.head == -1) return -1;
-
-    Index idx = free.head;
-    auto* node = node_at(v, idx);
-
-    free.head = node->next;
-    if (free.head == -1) {
-        free.tail = -1;
-    } else {
-        node_at(v, free.head)->prev = -1;
-    }
-    --free.size;
-    return idx;
-}
-
-void ListBase::push_free_unlocked(List& free, const NodeView& v,
-                                  Index idx) noexcept {
-    auto* node = node_at(v, idx);
-    node->prev = -1;
-    node->next = free.head;
-
-    if (free.head == -1) {
-        free.tail = idx;
-    } else {
-        node_at(v, free.head)->prev = idx;
-    }
-    free.head = idx;
-    ++free.size;
-}
-
-// ---------- used 链 ----------
-
-ListBase::Index ListBase::pop_used_unlocked(List& used,
-                                            const NodeView& v) noexcept {
-    if (used.head == -1) return -1;
-
-    Index idx = used.head;
-    auto* node = node_at(v, idx);
-
-    used.head = node->next;
-    if (used.head == -1) {
-        used.tail = -1;
-    } else {
-        node_at(v, used.head)->prev = -1;
-    }
-    --used.size;
-    return idx;
-}
 
 // ---------- 通用链表操作 ----------
 
-void ListBase::push_back_unlocked(List& list, const NodeView& v,
+ListBase::Index ListBase::pop_unlocked(List& list,
+                                            const NodeView& v) noexcept {
+    if (list.head == -1) return -1;
+
+    Index idx = list.head;
+    auto* node = node_at(v, idx);
+
+    list.head = node->next;
+    if (list.head == -1) {
+        list.tail = -1;
+    } else {
+        node_at(v, list.head)->prev = -1;
+    }
+    --list.size;
+    return idx;
+}
+
+void ListBase::push_unlocked(List& list, const NodeView& v,
                                   Index idx) noexcept {
     auto* node = node_at(v, idx);
     node->prev = list.tail;

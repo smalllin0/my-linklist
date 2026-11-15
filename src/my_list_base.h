@@ -52,16 +52,13 @@ protected:
     // ---------- 链表操作（静态，实现放 .cc）----------
 
     /// @brief 初始化 free 链：0 -> 1 -> ... -> capacity-1
-    static void init_free_list(List& free, const NodeView& v,
+    static void init_free_list(List& list, const NodeView& v,
                                Size capacity) noexcept;
 
-    static Index pop_free_unlocked(List& free, const NodeView& v) noexcept;
-    static void  push_free_unlocked(List& free, const NodeView& v,
-                                    Index idx) noexcept;
+    static Index pop_unlocked(List& list, const NodeView& v) noexcept;
 
-    static Index pop_used_unlocked(List& used, const NodeView& v) noexcept;
 
-    static void  push_back_unlocked(List& list, const NodeView& v,
+    static void  push_unlocked(List& list, const NodeView& v,
                                     Index idx) noexcept;
 
     static void  unlink_unlocked(List& list, const NodeView& v,
