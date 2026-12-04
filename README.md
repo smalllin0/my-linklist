@@ -82,10 +82,10 @@
      // ...
  }
 
- // 长耗时消费（回调在锁外执行）
+ // 长耗时消费（回调在锁外执行；返回 true = 这轮还没干完，重排回队尾）
  q.consume([](Msg& m) noexcept {
      // 慢操作、IO、甚至再次 emplace_back 本容器都可以
-     process(m);
+     return !process(m);        // true 让该节点下一轮再来
  });
 
  // 状态
@@ -187,29 +187,57 @@
 
  ### 6.5 长耗时消费
 
+ **两个入口，一套回调语义：返回 `true` 就重排，返回 `false` 就销毁。**
+
  ```cpp
  // 批量：一次性摘出整个 used_，锁外消费，锁内归还
+ // 返回：本次被重排的节点数（0 = 全部消费干净）
  template <typename Consumer>
- void consume(Consumer fn) noexcept;
+ Size consume(Consumer fn) noexcept;
 
- // 逐节点：每次只摘出一个，锁外消费，锁内归还
+ // 逐节点：每次只摘出一个，锁外消费
+ // 返回：是否取到了节点
  template <typename Consumer>
  bool consume_front(Consumer fn) noexcept;
-
- // 锁内条件消费：fn 返回 true 表示"保留该节点并停止"
- template <typename Consumer>
- Size consume_to(Consumer fn) noexcept;
  ```
 
- - `consume`：内部 `O(1)` 整体摘出，消费期间 `used_` 对
-   `clear / erase_if / for_each` **完全不可见**。
+ 两个入口的回调签名完全一样——`bool(T&) noexcept`，含义也完全一样：
+
+ | 回调返回 | 节点去向 | 对象 |
+|---|---|---|
+| `true` | 重排：挂回 `used_` **尾部**，下一轮还会被消费 | **不析构**，状态原样保留 |
+| `false` | 消费完：归还 `free_` | 析构 |
+
+ 差别只在**摘出粒度**，不在语义：
+
+ - `consume`：内部 `O(1)` 整体摘出，整批处理期间 `used_` 对
+   `clear / erase_if / for_each` **完全不可见**。适合"把队里现有的活一次
+   干完"。
  - `consume_front`：逐节点，只有"正在处理的那一个"对
    `clear / erase_if / for_each` 不可见。适合"边消费边允许 Clear 看到
-   剩余任务"的场景。
- - `consume_to`：回调在**锁内**执行，`fn` 返回 `true` 表示"保留该节点
-   并停止消费"，返回 `false` 表示"消费该节点并继续"。要求 `fn`
-   `noexcept`、快速、不重入。
- - 返回 `Size` 表示消费掉的节点数。
+   剩余任务"。
+ - 重排的节点保持**彼此原有的相对顺序**，并排在"处理期间新入队"的节点
+   之后（两个入口一致）。
+
+ 两个必须注意的点（`consume` / `consume_front` 相同）：
+
+ - 回调**恒返回 `true`** 会让函数永远报告"还有活"（节点挂回队尾、下一轮
+   又被摘出来），调用方必须自带退出条件，否则就是死循环；
+ - 重排的节点在回调返回后、挂回 `used_` 之前仍处于 `reserved_`，
+   `clear / erase_if / for_each` 这段时间看不到它 —— **Clear 之后它
+   还会再跑一轮**，所以不能用 `clear()` 当自循环任务的停止手段，
+   停止要靠业务自己的 stop 标志。
+
+ 典型写法（协作式轮转，把一个长任务切成多轮）：
+
+ ```cpp
+ // 每轮只处理一批，没干完的节点自己回队尾让出 CPU
+ while (list.consume([](Msg& m) noexcept {
+     return !drain_one_batch(m);   // true = 还没干完，下一轮再来
+ }) > 0) {
+     vTaskDelay(1);
+ }
+ ```
 
  ### 6.6 锁内访问
 
@@ -229,11 +257,19 @@
 
  ```cpp
  template <typename Predicate>
+ Size erase_until(Predicate stop) noexcept;   // 从队头删到谓词命中为止
+
+ template <typename Predicate>
  Size erase_if(Predicate pred) noexcept;
 
  void clear() noexcept;
  ```
 
+ - `erase_until`：从队头开始销毁，直到 `stop` 返回 `true`（命中节点及其后
+   全部保留）或队列为空，返回销毁数量。**这是"有界删除"，不是消费回调**：
+   谓词只回答"能不能停"，不决定节点去留、也不产生重排，所以它的 `bool`
+   与 `consume` 的 `true = 重排` 不是同一回事。谓词在**锁内**执行、
+   接收 `const T&`，必须 `noexcept`、快、不重入；析构在锁外。
  - `erase_if`：谓词在**锁内**执行，接收 `const T&`；**析构在锁外**执行，
    允许慢。返回移除数量。
  - `clear`：清空 `used_` 中的全部元素。不处理 `reserved_` 节点，
@@ -294,7 +330,7 @@
  | `emplace_back` / `construct`                 | 锁外         | ✅       | ✅             |
  | `consume` / `consume_front`                  | 锁外         | ✅       | ⚠️ 不可递归 consume |
  | `pop_front`                                  | 锁内         | ❌       | ❌             |
- | `consume_to` / `for_each` / `last` / `erase_if` | 锁内     | ❌       | ❌             |
+ | `erase_until` / `for_each` / `last` / `erase_if` | 锁内    | ❌       | ❌             |
  | `clear` / `~MyList`                          | 析构锁外     | ✅（析构）| ✅（析构）      |
 
  **额外约束**：
@@ -305,7 +341,14 @@
    - `erase_if` / `clear` 的析构在锁外执行，但**回调在锁内**；
    - `consume` / `consume_front` 在回调中再次 `emplace_back` 本容器是
      允许的（`reserved` 会正确计数），但**不可递归 `consume` 自身**，
-     否则会因为 `used_` 被摘空而"偷走"正在消费的节点。
+     否则会因为 `used_` 被摘空而"偷走"正在消费的节点；
+   - `consume` / `consume_front` 的回调返回 `true` 后，节点仍处于
+     `reserved_`，直到本轮结束才挂回 `used_` 尾部；这段时间
+     `clear` / `erase_if` / `for_each` 看不到它 —— 所以在回调里
+     `clear()` 之后它还会再跑一轮。
+   - `consume` 在回调执行期间把**整批**节点都记在 `reserved_`，因此
+     此时 `used_size()` 为 0、`size()` 不变，回调里的 `emplace_back`
+     只能用剩下的空槽；此时 `clear()` 也清不掉这一批。
 
 ---
 
@@ -319,9 +362,8 @@
  | `construct`                   | `fn(T*)` `nothrow`，且必须成功构造   |
  | `pop_front`                   | `T` `nothrow` 移动赋值、`nothrow` 析构 |
  | `for_each` / `last`           | 回调 `noexcept`                      |
- | `consume` / `consume_front`   | 回调 `noexcept`，`T` `nothrow` 析构  |
- | `consume_to`                  | 回调 `noexcept`，`T` `nothrow` 析构  |
- | `erase_if`                    | 谓词 `noexcept`，`T` `nothrow` 析构  |
+ | `consume` / `consume_front`   | 回调 `noexcept` 且返回 `bool`，`T` `nothrow` 析构 |
+ | `erase_until` / `erase_if`    | 谓词 `noexcept`，`T` `nothrow` 析构  |
  | `clear` / `~MyList`           | `T` `nothrow` 析构                   |
 
  这些约束由 `static_assert` 在编译期强制检查。**违反它们会编译失败**。
@@ -339,9 +381,9 @@
  | `emplace_back`                | O(1)       | 2        | 中间锁外构造              |
  | `construct`                   | O(1)       | 2        | 同上                      |
  | `pop_front`                   | O(1)       | 1        | 全程锁内                  |
- | `consume`                     | O(N)       | 2        | 整批摘出 + 归还           |
- | `consume_front`               | O(1)       | 2        | 每次一个节点              |
- | `consume_to`                  | O(K)       | 1        | K = 实际消费数            |
+ | `consume`                     | O(N)       | 2        | 整批摘出 + 分流 + 归还    |
+ | `consume_front`               | O(1)       | 2        | 每次一个节点；重排同样 2 次 |
+ | `erase_until`                 | O(K)       | 2        | K = 实际删除数            |
  | `for_each` / `last`           | O(N) / O(1)| 1        | 全程锁内                  |
  | `erase_if` / `clear`          | O(N)       | 2        | 中间锁外析构              |
  | `size` / `empty` / `full` 等  | O(1)       | 1        | 仅读计数                  |
@@ -356,15 +398,20 @@
 
  ### 11.1 何时用 `consume`，何时用 `consume_front`？
 
- - 批量清空、批量处理：用 `consume`（效率最高，锁内 O(1)）；
+ 两者的回调语义完全相同（`true` = 重排），只按**摘出粒度**选：
+
+ - 批量清空、批量处理：用 `consume`（锁内 O(1) 摘出 + O(1) 归还）；
  - 需要"边处理边响应 Clear 请求"：用 `consume_front`
    （剩余节点对 `clear` 可见）；
- - 需要"条件消费直到某节点"：用 `consume_to`
-   （回调在锁内，必须快）。
+ - 需要"把长任务切片 / 让节点自己排队再来一轮"：两者都行，回调按条件
+   返回 `true` 即可 —— `consume` 一轮做完一批再让出，`consume_front`
+   每处理一个就让出；要更细的让步粒度选后者。
+ - 想"删到某个节点为止"（有序屏障）：用 `erase_until`。**它不是消费
+   接口**，谓词的 `true` 表示"停在这里"，与重排无关。
 
  ### 11.2 避免在锁内回调中做重活
 
- `pop_front`、`for_each`、`last`、`consume_to`、`erase_if`、`clear`
+ `pop_front`、`for_each`、`last`、`erase_until`、`erase_if`、`clear`
  的回调 / 析构 / 谓词在锁内执行。若逻辑耗时长（IO、日志、再次访问
  其它受锁保护的容器），一律改用 `consume` / `consume_front`。
 
@@ -449,17 +496,34 @@
 
  ### Q2. `consume` 和 `consume_front` 的差别到底是什么？
 
- 假设 `used_` 里有 10 个元素：
+ **回调语义完全一样**（`true` = 重排，`false` = 销毁），差别只在摘出粒度。
+假设 `used_` 里有 10 个元素：
 
    - `consume`：**锁内**一次性把 10 个整体摘出，`used_` 变为空；
      此后 `clear` / `for_each` 看到的是空；锁外逐个处理。
    - `consume_front`：**锁内**只摘出 1 个，`used_` 剩 9 个；锁外处理
      这 1 个；循环 10 次。中途 `clear` 可以把剩下的 9 个清掉。
+   - 两者回调返回 `true` 时，该节点不销毁、挂回队尾：10 个都返回
+     `true` 就变成 10 个节点的轮转，直到某个节点返回 `false` 才退出。
+     `used_size()` 始终是 10，`size()` 也不变。
+
+ ### Q2.1 回调恒返回 `true` 会怎样？
+
+ 死循环 —— 节点挂回队尾、下一轮又被摘出来，函数永远报告"还有活"。
+ 这是设计上的"自重排"，退出条件必须写在业务里（例如处理完一批就返回
+ `false`）。另外它不会饿死同一张表里的其它节点（回队尾而不是留在头部），
+ 但会持续占用调用方线程。
+
+ ### Q2.2 `erase_until` 的 `bool` 也是"重排"吗？
+
+ 不是。它属于"删除"，谓词只回答"能不能停在这里"，`true` = 停下并保留
+ 该节点及其后全部，`false` = 删掉这个再往下看。没有重排概念，也不接受
+ `T&`（只给 `const T&`），从类型上就堵住了"顺手改节点"的用法。
 
  ### Q3. 回调里能再次 `emplace_back` 本容器吗？
 
    - 在 `consume` / `consume_front` 的回调里：**能**（回调在锁外）。
-   - 在 `pop_front` / `for_each` / `last` / `consume_to` / `erase_if`
+   - 在 `pop_front` / `for_each` / `last` / `erase_until` / `erase_if`
      的回调里：**不能**（回调在锁内，重入会死锁）。
 
  ### Q4. 构造过程中抛异常怎么办？

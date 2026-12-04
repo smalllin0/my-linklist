@@ -4,8 +4,9 @@
 //  覆盖：
 //    - 基础 FIFO / 容量边界 / 空列表边界
 //    - 状态查询 / size 不变量 / reserved_size
-//    - 所有消费接口（pop / consume / consume_front / consume_to）
-//    - 所有销毁接口（clear / erase_if）
+//    - 所有消费接口（pop / consume / consume_front）
+//      统一语义："回调返回 true 即重排"，两个入口行为一致、只是摘出粒度不同
+//    - 所有销毁接口（clear / erase_if / erase_until）
 //    - 所有生产接口（emplace_back / construct）
 //    - 所有遍历接口（for_each / last）
 //    - NoLock 版本 / 非平凡类型 / 容量 1
@@ -175,10 +176,10 @@ static bool test_empty_list_operations() {
     int out = 0;
     TEST_ASSERT_FALSE(list.pop_front(out));
 
-    TEST_ASSERT_FALSE(list.consume_front([](int&) noexcept {}));
+    TEST_ASSERT_FALSE(list.consume_front([](int&) noexcept { return false; }));
 
-    TEST_ASSERT_EQ(list.consume_to([](int&) noexcept { return false; }),
-                   0, "空列表 consume_to");
+    TEST_ASSERT_EQ(list.erase_until([](const int&) noexcept { return false; }),
+                   0, "空列表 erase_until");
 
     TEST_ASSERT_FALSE(list.last([](int&) noexcept {}));
 
@@ -240,8 +241,9 @@ static bool test_consume_front_one_by_one() {
     for (int i = 0; i < 5; i++) list.emplace_back(i);
 
     int consumed = 0;
-    while (list.consume_front([&](int&) noexcept {
+    while (list.consume_front([&](int&) noexcept -> bool {
         consumed++;
+        return false;                       // false = 真正消费
     })) {
         TEST_ASSERT_EQ(list.used_size(), 5 - consumed, "消费后 used_size");
     }
@@ -250,11 +252,98 @@ static bool test_consume_front_one_by_one() {
     return true;
 }
 
+/// 回调返回 true：节点不销毁，挂回队尾，其它节点先跑一轮
+static bool test_consume_front_requeue_order() {
+    MyList<int, 8> list;
+    for (int i = 1; i <= 3; i++) list.emplace_back(i);
+
+    int seen[8] = {0};
+    int calls = 0;
+    while (list.consume_front([&](int& v) noexcept -> bool {
+        if (calls < 8) seen[calls] = v;
+        calls++;
+        if (calls > 32) return false;       // 防死循环：真死循环时会被下面的断言抓到
+        if (v < 10) { v += 10; return true; }
+        return false;
+    })) {
+        TEST_ASSERT_EQ(list.size(),
+                       list.used_size() + list.reserved_size(),
+                       "重排期间 size 不变量");
+        TEST_ASSERT_EQ(list.reserved_size(), 0, "重排落盘后 reserved 归零");
+    }
+
+    // 顺序：1,2,3 各重排一次，然后 11,12,13 依次被消费
+    TEST_ASSERT_EQ(calls, 6, "回调次数 = 3 次重排 + 3 次消费");
+    const int expect[6] = {1, 2, 3, 11, 12, 13};
+    for (int i = 0; i < 6; i++) {
+        TEST_ASSERT_EQ(seen[i], expect[i], "重排顺序：回队尾而非留在头部");
+    }
+    TEST_ASSERT_EQ(list.used_size(), 0, "最终清空");
+    return true;
+}
+
+/// 重排不析构：只在回调返回 false 的那一轮销毁
+static bool test_consume_front_requeue_lifecycle() {
+    Tracked::destroyed = 0;
+    int requeues = 0;
+    int drops    = 0;
+
+    {
+        MyList<Tracked, 4> list;
+        list.emplace_back(1);
+        list.emplace_back(2);
+
+        while (list.consume_front([&](Tracked& t) noexcept -> bool {
+            if (t.value < 10) {
+                TEST_ASSERT_EQ(Tracked::destroyed, 0, "重排期间不得析构");
+                t.value += 10;
+                requeues++;
+                return true;
+            }
+            drops++;
+            return false;
+        })) {}
+
+        TEST_ASSERT_EQ(requeues, 2, "两个节点各重排一次");
+        TEST_ASSERT_EQ(drops,    2, "两个节点各消费一次");
+        TEST_ASSERT_EQ(Tracked::destroyed, 2, "每个对象恰好析构一次");
+    }
+
+    TEST_ASSERT_EQ(Tracked::destroyed, 2, "作用域结束不重复析构");
+    return true;
+}
+
+/// 重排的节点在"回调返回 → 挂回 used_"之间对 clear 不可见
+static bool test_consume_front_requeue_clear_window() {
+    MyList<int, 8> list;
+    for (int i = 0; i < 3; i++) list.emplace_back(i);
+
+    bool cleared = false;
+    int  calls   = 0;
+    while (list.consume_front([&](int&) noexcept -> bool {
+        calls++;
+        if (calls > 8) return false;
+        if (!cleared) {
+            cleared = true;
+            list.clear();                   // 回调在锁外，允许重入
+            TEST_ASSERT_EQ(list.used_size(), 0, "clear 后 used_ 为空");
+            return true;                    // 当前节点仍会重排回来
+        }
+        return false;
+    })) {}
+
+    TEST_ASSERT_TRUE(cleared);
+    TEST_ASSERT_EQ(calls, 2, "clear 之后当前节点还会多跑一轮");
+    TEST_ASSERT_EQ(list.used_size(),     0, "最终清空");
+    TEST_ASSERT_EQ(list.reserved_size(), 0, "reserved 归零");
+    return true;
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 //  六、consume —— 批量消费
 // ════════════════════════════════════════════════════════════════════════════
 
-/// 一次性消费全部元素
+/// 一次性消费全部元素（回调恒 false = 全部销毁）
 static bool test_consume_all() {
     MyList<Tracked, 8> list;
     list.emplace_back();
@@ -262,29 +351,120 @@ static bool test_consume_all() {
     list.emplace_back();
 
     int count = 0;
-    list.consume([&](Tracked&) noexcept {
+    auto requeued = list.consume([&](Tracked&) noexcept {
         count++;
+        return false;
     });
 
     TEST_ASSERT_EQ(count, 3,            "consume 回调次数");
+    TEST_ASSERT_EQ(requeued, 0,         "无重排");
     TEST_ASSERT_EQ(list.used_size(), 0, "consume 后 used_size");
+    TEST_ASSERT_EQ(list.reserved_size(), 0, "reserved 归零");
+    return true;
+}
+
+/// consume 的重排语义：返回 true 的节点不析构、回到队尾，下一轮还能取到
+static bool test_consume_requeue_round() {
+    Tracked::destroyed = 0;
+    MyList<Tracked, 8> list;
+    for (int i = 0; i < 3; i++) list.emplace_back(i);
+
+    int round = 0;
+    int calls = 0;
+    // 第一轮：value == 0 的节点要求再来一次，其余销毁
+    auto requeued = list.consume([&](Tracked& t) noexcept {
+        calls++;
+        if (round == 0 && t.value == 0) {
+            t.value = 100;          // 状态保留，第二轮可见
+            return true;
+        }
+        return false;
+    });
+
+    TEST_ASSERT_EQ(calls, 3,            "第一轮处理全部 3 个");
+    TEST_ASSERT_EQ(requeued, 1,         "重排 1 个");
+    TEST_ASSERT_EQ(list.used_size(), 1, "剩 1 个在队列里");
+    TEST_ASSERT_EQ(list.reserved_size(), 0, "reserved 归零");
+    TEST_ASSERT_EQ(Tracked::destroyed, 2, "被销毁 2 个，重排的那个还活着");
+
+    // 第二轮：确认取到的是同一个对象，且状态被保留
+    round = 1;
+    requeued = list.consume([&](Tracked& t) noexcept {
+        calls++;
+        TEST_ASSERT_EQ(t.value, 100, "重排保留对象状态");
+        return false;
+    });
+
+    TEST_ASSERT_EQ(requeued, 0,         "第二轮不再重排");
+    TEST_ASSERT_EQ(list.used_size(), 0, "队列已空");
+    TEST_ASSERT_EQ(Tracked::destroyed, 3, "累计销毁 3 个");
+    return true;
+}
+
+/// consume 重排的节点保持原有相对顺序，并排在处理期间新入队的节点之后
+static bool test_consume_requeue_order() {
+    MyList<int, 8> list;
+    for (int i = 0; i < 4; i++) list.emplace_back(i);
+
+    // 处理 0 时插入新节点 99；0/2 要求重排
+    auto requeued = list.consume([&](int& v) noexcept {
+        if (v == 0) {
+            list.emplace_back(99);
+            return true;
+        }
+        return v == 2;
+    });
+
+    TEST_ASSERT_EQ(requeued, 2,         "0 和 2 重排");
+    TEST_ASSERT_EQ(list.used_size(), 3, "99 + 两个重排节点");
+
+    // 期望顺序：99（处理期间新入队）→ 0 → 2（重排保持相对顺序）
+    int out = 0;
+    TEST_ASSERT_TRUE(list.pop_front(out));
+    TEST_ASSERT_EQ(out, 99, "新入队的排在最前");
+    TEST_ASSERT_TRUE(list.pop_front(out));
+    TEST_ASSERT_EQ(out, 0,  "重排按原顺序");
+    TEST_ASSERT_TRUE(list.pop_front(out));
+    TEST_ASSERT_EQ(out, 2,  "重排按原顺序");
+    return true;
+}
+
+/// consume 的重排节点在回调期间仍算 reserved_，size() 不变量成立
+static bool test_consume_requeue_invariants() {
+    Tracked::destroyed = 0;
+    MyList<Tracked, 8> list;
+    for (int i = 0; i < 4; i++) list.emplace_back(i);
+
+    auto requeued = list.consume([&](Tracked&) noexcept {
+        // 整批摘出期间，所有节点都在 reserved_
+        TEST_ASSERT_EQ(list.used_size(), 0, "处理期间 used_ 为空");
+        TEST_ASSERT_EQ(list.reserved_size(), 4, "处理期间全在 reserved_");
+        TEST_ASSERT_EQ(list.size(), 4, "size 不变量");
+        return true;
+    });
+
+    TEST_ASSERT_EQ(requeued, 4,         "全部重排");
+    TEST_ASSERT_EQ(list.used_size(), 4, "全部回到队列");
+    TEST_ASSERT_EQ(list.reserved_size(), 0, "reserved 归零");
+    TEST_ASSERT_EQ(list.size(), 4, "size 不变量");
+    TEST_ASSERT_EQ(Tracked::destroyed, 0, "没有任何对象被析构");
     return true;
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-//  七、consume_to —— 锁内条件消费
+//  七、erase_until —— 有界删除（不是消费回调）
 // ════════════════════════════════════════════════════════════════════════════
 
-/// 消费到条件成立（节点值 == 4）为止，该节点保留
-static bool test_consume_to_stops_at_predicate() {
+/// 删除到条件成立（节点值 == 4）为止，命中节点保留
+static bool test_erase_until_stops_at_predicate() {
     MyList<int, 8> list;
     for (int i = 0; i < 6; i++) list.emplace_back(i);
 
-    auto consumed = list.consume_to([](int& v) noexcept -> bool {
+    auto removed = list.erase_until([](const int& v) noexcept -> bool {
         return v == 4;
     });
 
-    TEST_ASSERT_EQ(consumed, 4,         "被消费的数量");
+    TEST_ASSERT_EQ(removed, 4,         "被删除的数量");
     TEST_ASSERT_EQ(list.used_size(), 2, "剩余数量");
 
     int value = 0;
@@ -293,30 +473,30 @@ static bool test_consume_to_stops_at_predicate() {
     return true;
 }
 
-/// 谓词永不返回 true → 应消费全部
-static bool test_consume_to_consumes_all() {
+/// 谓词永不返回 true → 应删除全部
+static bool test_erase_until_removes_all() {
     MyList<int, 8> list;
     for (int i = 0; i < 5; i++) list.emplace_back(i);
 
-    auto consumed = list.consume_to([](int&) noexcept {
+    auto removed = list.erase_until([](const int&) noexcept {
         return false;
     });
 
-    TEST_ASSERT_EQ(consumed, 5,         "消费全部");
+    TEST_ASSERT_EQ(removed, 5,         "删除全部");
     TEST_ASSERT_EQ(list.used_size(), 0, "列表已空");
     return true;
 }
 
-/// 谓词立即返回 true → 应消费 0 个
-static bool test_consume_to_stops_immediately() {
+/// 谓词立即返回 true → 应删除 0 个
+static bool test_erase_until_stops_immediately() {
     MyList<int, 8> list;
     for (int i = 0; i < 5; i++) list.emplace_back(i);
 
-    auto consumed = list.consume_to([](int&) noexcept {
+    auto removed = list.erase_until([](const int&) noexcept {
         return true;
     });
 
-    TEST_ASSERT_EQ(consumed, 0,         "消费 0 个");
+    TEST_ASSERT_EQ(removed, 0,         "删除 0 个");
     TEST_ASSERT_EQ(list.used_size(), 5, "列表不变");
     return true;
 }
@@ -534,15 +714,21 @@ static TestCase KTests[] = {
     {"size_invariant",                   test_size_invariant},
 
     // ── 逐个消费 ──
-    {"consume_front_one_by_one",         test_consume_front_one_by_one},
+    {"consume_front_one_by_one",          test_consume_front_one_by_one},
+    {"consume_front_requeue_order",       test_consume_front_requeue_order},
+    {"consume_front_requeue_lifecycle",   test_consume_front_requeue_lifecycle},
+    {"consume_front_requeue_clear_window", test_consume_front_requeue_clear_window},
 
-    // ── 批量消费 ──
+    // ── 批量消费（与 consume_front 同一套 "true = 重排" 语义）──
     {"consume_all",                      test_consume_all},
+    {"consume_requeue_round",            test_consume_requeue_round},
+    {"consume_requeue_order",            test_consume_requeue_order},
+    {"consume_requeue_invariants",       test_consume_requeue_invariants},
 
-    // ── 条件消费 ──
-    {"consume_to_stops_at_predicate",    test_consume_to_stops_at_predicate},
-    {"consume_to_consumes_all",          test_consume_to_consumes_all},
-    {"consume_to_stops_immediately",     test_consume_to_stops_immediately},
+    // ── 有界删除（谓词，不是消费回调）──
+    {"erase_until_stops_at_predicate",   test_erase_until_stops_at_predicate},
+    {"erase_until_removes_all",          test_erase_until_removes_all},
+    {"erase_until_stops_immediately",    test_erase_until_stops_immediately},
 
     // ── 条件删除 ──
     {"erase_if_removes_odd",             test_erase_if_removes_odd},

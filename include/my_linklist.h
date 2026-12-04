@@ -47,12 +47,20 @@ struct NoLock {
 ///     size() = used_.size + reserved_
 ///     full() = (free_.size == 0)
 /// 【并发契约】（仅 LockPolicy 提供同步时有效）
-///   - for_each / last / consume_to / erase_if 的回调在锁内执行，
+///   - for_each / last / erase_if / erase_until 的回调在锁内执行，
 ///     必须 noexcept、快速、不重入
 ///   - consume / consume_front / construct 的回调在锁外执行，
 ///     允许慢、阻塞、IO、再次访问本容器
-///   - consume_front 是逐节点消费，只有"正在处理的节点"对
-///     clear / erase_if / for_each 不可见
+///   - 【所有消费回调只有一种语义】返回 true = 重排（该节点不析构，
+///     回到 used_ 尾部，下一轮还会被消费）；返回 false = 消费完
+///     （析构，槽位归还 free_）。"重排到哪"由入口决定，回调不必关心：
+///       consume       整批摘出 → 逐个处理 → 重排的回队尾（全程 2 次加锁）
+///       consume_front 只摘一个 → 处理 → 重排的回队尾（每节点 2 次加锁）
+///   - 重排的节点在回调返回后、挂回 used_ 之前仍处于 reserved_，
+///     这段时间它对 clear / erase_if / for_each 同样不可见 ——
+///     即 Clear 之后它还会再跑一轮，Clear 不是停止自循环的手段
+///   - erase_if / erase_until 是"删除"，回调是谓词，不参与去留决策、
+///     不产生重排；别把它们的 bool 当成消费回调的 bool
 ///   - 所有销毁操作只处理 used_ 节点，不碰 reserved_ 节点
 ///   - 析构 ~MyList() 的前置条件：reserved_ == 0
 /// 【API 分层】
@@ -60,17 +68,16 @@ struct NoLock {
 ///                free_size / capacity
 ///   生产          emplace_back / construct
 ///   短消费        pop_front
-///   长耗时消费    consume / consume_front
-///   锁内条件消费  consume_to
+///   长耗时消费    consume / consume_front（回调返回 bool，true = 重排）
 ///   锁内访问      for_each / last
-///   锁内销毁      erase_if / clear
+///   锁内销毁      erase_if / erase_until / clear
 /// 【异常安全】
 ///   - 除 emplace_back / construct 外，其余方法均 noexcept
 ///   - emplace_back 要求 T 从 Args 构造 noexcept
 ///   - construct    要求 fn 是 noexcept，且 fn 内部保证构造成功
 ///   - pop_front    要求 T 移动赋值 noexcept
-///   - for_each / last / consume_to / erase_if 要求回调与析构 noexcept
-///   - consume / consume_front 要求回调与析构 noexcept
+///   - for_each / last / erase_if / erase_until 要求回调与析构 noexcept
+///   - consume / consume_front 要求回调返回 bool 且 noexcept，析构 noexcept
 template<typename T, std::int16_t Capacity, typename LockPolicy = std::mutex>
 class MyList : private ListBase {
     static_assert(Capacity > 0, "Capacity must be greater than 0");
@@ -318,47 +325,86 @@ public:
     // ============================================================
 
     /// @brief 消费调用时刻 used_ 中的所有元素
-    ///        内部：锁内 O(1) 整体摘出 → 锁外逐个 fn + 析构 → 锁内 O(1) 归还
-    /// @note 回调 fn 在锁外执行，允许慢、阻塞、IO、再次访问本容器
+    ///        内部：锁内 O(1) 整体摘出 → 锁外逐个处理并分流 → 锁内 O(1) 归还
+    /// @param fn 处理节点；返回 true = 重排（不析构，追加到 used_ 尾部，
+    ///           下一轮还会被消费）；返回 false = 消费完（析构并归还 free_）
+    /// @return 本次被重排（返回 true）的节点数；0 表示全部消费干净
+    /// @note 与 consume_front 的回调语义完全一致，区别只在摘出粒度：
+    ///       - consume        一次性摘出整批，处理期间 used_ 对
+    ///                        clear / erase_if / for_each 不可见
+    ///       - consume_front  逐节点，只有正在处理的那一个不可见
+    ///       回调在锁外执行，允许慢、阻塞、IO、再次访问本容器
     ///       （但不能递归调用 consume）。回调接受 T&。
+    ///       重排的节点保持彼此原有的相对顺序，并排在"处理期间新入队"的
+    ///       节点之后。恒返回 true 会让本函数永远返回 > 0，调用方必须自带
+    ///       退出条件，否则就是死循环。
     template<typename Consumer>
-    void consume(Consumer fn) noexcept {
-        static_assert(std::is_nothrow_invocable_v<Consumer, T&>,
-                      "Consumer must be nothrow invocable with T&");
+    Size consume(Consumer fn) noexcept {
+        static_assert(std::is_nothrow_invocable_r_v<bool, Consumer&, T&>,
+                      "Consumer must be nothrow invocable with T& and return "
+                      "bool (true = requeue, false = consume)");
         static_assert(std::is_nothrow_destructible_v<T>,
                       "T must be nothrow destructible");
 
-        List tmp;
+        List all;
         {
             Guard lock(mtx_);
-            detach_all_locked(tmp);
+            detach_all_locked(all);
+        }
+        const Size total = all.size;
+        if (total == 0) return 0;
+
+        // 锁外：一次遍历，按回调返回值分流。push 会改写节点的 next，
+        // 所以必须先存 next 再分流（同 detach_if_locked 的手法）。
+        Index i = all.head;
+        all = List{};              // 节点已在本函数内逐一接管，清掉原链
+
+        List keep;                 // true ：保持存活，待挂回 used_ 尾
+        List dead;                 // false：已析构，待归还 free_
+        while (i != -1) {
+            const Index next = nodes_[i].next;
+            if (fn(*object_ptr(i))) {
+                push_back_unlocked(keep, i);
+            } else {
+                object_ptr(i)->~T();
+                push_back_unlocked(dead, i);
+            }
+            i = next;
         }
 
-        destroy_list_unlocked(tmp, fn);
-
+        const Size requeued = keep.size;
         {
             Guard lock(mtx_);
-            reclaim_locked(tmp);
+            reserved_ -= total;    // 全部节点都已落地：要么 free_，要么 used_
+            splice_unlocked(free_, dead);
+            splice_unlocked(used_, keep);   // 重排：追加到队尾
         }
+        return requeued;
     }
 
     // ============================================================
     // 长耗时消费：逐节点
     // ============================================================
 
-    /// @brief 消费 used_ 头部一个节点：锁内摘出 → 锁外 fn + 析构 → 锁内归还
+    /// @brief 消费 used_ 头部一个节点：锁内摘出 → 锁外处理 → 按回调返回值
+    ///        决定"重排回队尾"还是"析构并归还槽位"
+    /// @param fn 处理节点；返回 true = 重排（不析构，挂回 used_ 尾部，
+    ///           下一轮还会被消费）；返回 false = 消费完（析构并归还 free_）
     /// @return used_ 为空返回 false
-    /// @note 与 consume 的区别：
-    ///       - consume        一次性摘出整批，消费期间 used_ 对
+    /// @note 与 consume 的回调语义完全一致（true = 重排），区别只在摘出粒度：
+    ///       - consume        一次性摘出整批，处理期间 used_ 对
     ///                        clear / erase_if / for_each 不可见
     ///       - consume_front  逐节点，只有正在处理的那一个对
     ///                        clear / erase_if / for_each 不可见
-    ///       适合"边消费边能被 Clear 看到剩余任务"的场景。
+    ///       重排语义下 fn 恒返回 true 会让本函数永远返回 true（节点挂回队尾、
+    ///       下一轮又被摘出来），调用方必须自带退出条件，否则就是死循环。
+    ///       重排不释放对象：arg / 内联数据原样保留，析构推迟到真正 drop。
     ///       fn 与析构必须 noexcept。回调接受 T&。
     template<typename Consumer>
     bool consume_front(Consumer fn) noexcept {
-        static_assert(std::is_nothrow_invocable_v<Consumer, T&>,
-                      "Consumer must be nothrow invocable with T&");
+        static_assert(std::is_nothrow_invocable_r_v<bool, Consumer&, T&>,
+                      "Consumer must be nothrow invocable with T& and return "
+                      "bool (true = requeue, false = consume)");
         static_assert(std::is_nothrow_destructible_v<T>,
                       "T must be nothrow destructible");
 
@@ -370,59 +416,67 @@ public:
             ++reserved_;
         }
 
-        fn(*object_ptr(idx));        
-        object_ptr(idx)->~T();      
+        // 锁外处理：去留由回调返回值决定
+        const bool requeue = fn(*object_ptr(idx));
+        if (!requeue) object_ptr(idx)->~T();
 
         {
             Guard lock(mtx_);
             --reserved_;
-            push_free_unlocked(idx);
+            if (requeue) {
+                // 重排：不析构，挂回 used_ 尾部，让其它节点先跑（轮转）
+                push_back_unlocked(used_, idx);
+            } else {
+                push_free_unlocked(idx);
+            }
         }
         return true;
 
     }
 
-    /// @brief 从 used_ 头部开始消费，直到 fn 返回 true（该节点保留）或队列为空
-    /// @return 消费掉的节点数
-    /// @note 回调在锁内执行，必须 noexcept、快速、不重入本容器。
-    ///       返回 true 表示"保留该节点并停止消费"。回调接受 T&。
-    template<typename Consumer>
-    Size consume_to(Consumer fn) noexcept {
-        static_assert(std::is_nothrow_invocable_r_v<bool, Consumer, T&>,
-                      "Consumer must be nothrow invocable with T&, returning bool");
-        static_assert(std::is_nothrow_destructible_v<T>,
-                      "T must be nothrow destructible");
-
-        List consume_list;
-        {
-            Guard lock(mtx_);
-            while (used_.head != -1) {
-                auto i = used_.head;
-                if (fn(*object_ptr(i))) break;
-
-                auto idx = pop_used_unlocked();
-                push_back_unlocked(consume_list, idx);
-            }
-            if (consume_list.size == 0) return 0;
-            reserved_ += consume_list.size;
-        }
-
-        for (auto i = consume_list.head; i != -1; i = nodes_[i].next) {
-            object_ptr(i)->~T();
-        }
-
-        auto consume_size = consume_list.size;
-        {
-            Guard lock(mtx_);
-            reserved_ -= consume_list.size;
-            splice_unlocked(free_, consume_list);
-        }
-        return consume_size;
-    }
-
     // ============================================================
     // 锁内销毁
     // ============================================================
+
+    /// @brief 从队头开始销毁节点，直到谓词返回 true（命中节点保留）或队列为空
+    /// @param stop 停止谓词：true = "停在这里"，该节点及其后全部保留
+    /// @return 被销毁的节点数
+    /// @note 这是"有界删除"，不是消费回调 —— 谓词只回答"能不能停"，
+    ///       既不决定节点去留，也不产生重排，因此不受 consume 的
+    ///       "true = 重排"约定约束。谓词在锁内执行、接受 const T&，
+    ///       必须 noexcept、快、不重入本容器；析构在锁外执行。
+    template<typename Predicate>
+    Size erase_until(Predicate stop) noexcept {
+        static_assert(std::is_nothrow_invocable_r_v<bool, Predicate&, const T&>,
+                      "Predicate must be nothrow invocable with const T& "
+                      "returning bool");
+        static_assert(std::is_nothrow_destructible_v<T>,
+                      "T must be nothrow destructible");
+
+        List removed;
+        {
+            Guard lock(mtx_);
+            while (used_.head != -1) {
+                const Index i = used_.head;
+                if (stop(*object_ptr(i))) break;   // 命中：保留它及之后全部
+                push_back_unlocked(removed, pop_used_unlocked());
+            }
+            if (removed.size == 0) return 0;
+            reserved_ += removed.size;
+        }
+
+        for (Index i = removed.head; i != -1; i = nodes_[i].next) {
+            object_ptr(i)->~T();
+        }
+
+        const Size removed_size = removed.size;
+        {
+            Guard lock(mtx_);
+            reserved_ -= removed_size;
+            splice_unlocked(free_, removed);
+        }
+        return removed_size;
+    }
 
     /// @brief 移除所有满足谓词的元素
     /// @return 被移除的元素数量

@@ -66,7 +66,7 @@ static void demo_capacity() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-//  Demo 3：consume_front 逐个消费
+//  Demo 3：consume_front 逐个消费（回调返回 false = 消费，true = 重排）
 // ════════════════════════════════════════════════════════════════════════════
 
 static void demo_consume_front() {
@@ -76,13 +76,35 @@ static void demo_consume_front() {
     for (int i = 0; i < 5; i++) list.emplace_back(i);
 
     int count = 0;
-    while (list.consume_front([&](int& v) noexcept {
+    while (list.consume_front([&](int& v) noexcept -> bool {
         ESP_LOGI(TAG, "  消费：%d", v);
         count++;
+        return false;                       // false = 消费完毕，归还槽位
     })) {
         // 每次消费后 used_size 递减
     }
     ESP_LOGI(TAG, "总共消费 %d 个", count);
+
+    // 重排：返回 true 的节点不析构，挂回 used_ 尾部，下一轮再消费。
+    // 这里每个节点处理两遍：第一遍 +10 并重排，第二遍真正消费。
+    MyList<int, 8> again;
+    for (int i = 1; i <= 3; i++) again.emplace_back(i);
+
+    int calls = 0;
+    while (again.consume_front([&](int& v) noexcept -> bool {
+        ++calls;
+        if (v < 10) {
+            v += 10;
+            ESP_LOGI(TAG, "  #%d 重排：%d -> %d", calls, v - 10, v);
+            return true;                    // true = 挂回队尾
+        }
+        ESP_LOGI(TAG, "  #%d 消费：%d", calls, v);
+        return false;
+    })) {
+        if (calls > 32) break;              // 防呆：正常不会触发
+    }
+    ESP_LOGI(TAG, "重排演示：%d 次回调，剩余 used_size=%d",
+             calls, (int)again.used_size());
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -90,38 +112,66 @@ static void demo_consume_front() {
 // ════════════════════════════════════════════════════════════════════════════
 
 static void demo_consume_all() {
-    ESP_LOGI(TAG, "=== Demo 4: consume 批量 ===");
+    ESP_LOGI(TAG, "=== Demo 4: consume 批量（回调返回 false = 全部销毁）===");
 
     MyList<int, 8> list;
     for (int i = 0; i < 5; i++) list.emplace_back(i * 100);
 
     int sum = 0;
-    list.consume([&](int& v) noexcept {
+    auto requeued = list.consume([&](int& v) noexcept {
         sum += v;
         ESP_LOGI(TAG, "  批处理：%d", v);
+        return false;                   // 不重排
     });
-    ESP_LOGI(TAG, "累加和 = %d", sum);
+    ESP_LOGI(TAG, "累加和 = %d，重排 %d 个", sum, (int)requeued);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-//  Demo 5：consume_to 条件消费
+//  Demo 4.1：consume 的重排（与 consume_front 同一语义）
 // ════════════════════════════════════════════════════════════════════════════
 
-static void demo_consume_to() {
-    ESP_LOGI(TAG, "=== Demo 5: consume_to（遇到 3 停止）===");
+static void demo_consume_requeue() {
+    ESP_LOGI(TAG, "=== Demo 4.1: consume 重排（偶数先跳过一轮）===");
+
+    MyList<int, 8> list;
+    for (int i = 0; i < 5; i++) list.emplace_back(i);
+
+    int round = 0;
+    while (true) {
+        ++round;
+        auto requeued = list.consume([&](int& v) noexcept {
+            // 第一轮：偶数请求重排；第二轮：全部处理掉
+            return round == 1 && (v % 2) == 0;
+        });
+        ESP_LOGI(TAG, "  第 %d 轮：重排 %d 个，剩余 used_size=%d",
+                 round, (int)requeued, (int)list.used_size());
+        if (requeued == 0) break;
+    }
+    ESP_LOGI(TAG, "共 %d 轮；语义与 consume_front 完全一致", round);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+//  Demo 5：erase_until —— 有界删除（谓词，不是消费）
+// ════════════════════════════════════════════════════════════════════════════
+
+static void demo_erase_until() {
+    ESP_LOGI(TAG, "=== Demo 5: erase_until（删到遇到 3 为止，保留 3）===");
 
     MyList<int, 8> list;
     for (int i = 0; i < 6; i++) list.emplace_back(i);
 
-    auto n = list.consume_to([](int& v) noexcept -> bool {
-        return v == 3;                  // 遇到 3 停止，保留它
+    auto n = list.erase_until([](const int& v) noexcept -> bool {
+        return v == 3;                  // 遇到 3 停下，3 及之后全部保留
     });
-    ESP_LOGI(TAG, "消费了 %d 个；used_size = %d", (int)n, (int)list.used_size());
+    ESP_LOGI(TAG, "删除了 %d 个；used_size = %d", (int)n, (int)list.used_size());
 
     int head = 0;
-    auto ok = list.pop_front(head);
-    ok = false; // 防止编译器警告
-    ESP_LOGI(TAG, "剩下的队头 = %d（应为 3）", head);
+    if (list.last([&](int& v) noexcept { head = v; })) {
+        ESP_LOGI(TAG, "队尾 = %d（应为 5）", head);
+    }
+    if (list.pop_front(head)) {
+        ESP_LOGI(TAG, "队头 = %d（应为 3）", head);
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -298,7 +348,8 @@ extern "C" void app_main() {
     demo_capacity();
     demo_consume_front();
     demo_consume_all();
-    demo_consume_to();
+    demo_consume_requeue();
+    demo_erase_until();
     demo_erase_if();
     demo_for_each();
     demo_last();
